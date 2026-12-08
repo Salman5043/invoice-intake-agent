@@ -1,0 +1,1 @@
+"""Invoice intake automation prototype."""
