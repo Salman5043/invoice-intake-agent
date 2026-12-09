@@ -17,12 +17,13 @@ The project processes digital PDFs, scanned PDFs, and image-based invoices. It c
 - Duplicate checks against the accounting API and a local SQLite registration ledger.
 - Tax-code inference only when supported by source-document evidence.
 - Explicit human confirmation before accounting registration.
-- Blocked invoices cannot be registered.
+- Blocking of invoices with hard validation failures.
 - Local duplicate ledger updates only after a successful accounting API response.
+- A launcher that starts or reuses the assessment-provided accounting API when validation or registration is requested.
 
 ## Requirements
 
-- Python 3.12 or later.
+- Python 3.11 or later.
 - [uv](https://docs.astral.sh/uv/) for dependency and environment management.
 - A Groq API key.
 - The assessment-provided `accounting_api.py` file.
@@ -59,15 +60,47 @@ Keep `.env` private. Do not commit API keys or other secrets.
 
 Groq Free-tier rate limits vary by model and account. Check the Groq console for the limits applicable to your account.
 
-## Start the accounting API
+## Run the application
 
-The assessment supplies the original `accounting_api.py` implementation. This project integrates with that API without changing its behavior.
+The recommended entry point is `run.py`. It provides a single-command workflow for invoice processing and accounting API integration.
 
-Start the API in a separate PowerShell terminal:
+### Extract an invoice
 
 ```powershell
-uv run python accounting_api.py
+uv run python run.py invoices/invoice_01.pdf --extract
 ```
+
+Extraction-only execution does not start the accounting API.
+
+### Validate an invoice
+
+```powershell
+uv run python run.py invoices/invoice_01.pdf --validate
+```
+
+The launcher starts the assessment-provided accounting API if it is not already running, waits for it to become healthy, and then runs invoice extraction and validation.
+
+### Register an invoice
+
+```powershell
+uv run python run.py invoices/invoice_01.pdf --register
+```
+
+The application extracts and validates the invoice, displays the results, and requests explicit human confirmation before registration.
+
+When the launcher starts the accounting API, it keeps that API running after the CLI finishes so that registered records can be inspected. Press `Ctrl+C` to stop the API and exit the launcher.
+
+If the accounting API is already running, the launcher reuses it and does not stop that existing process.
+
+The launcher also supports:
+
+```powershell
+uv run python run.py --help
+```
+
+## Accounting API
+
+The assessment supplies the original `accounting_api.py` implementation. This project integrates with that API without changing its behavior.
 
 The API listens on:
 
@@ -91,13 +124,27 @@ The supplied API uses:
 - Five predefined partner records.
 - Tax codes `T10` and `T08`.
 
-The API stores invoice records in memory. All registered records are cleared when the API process restarts. This is a limitation of the supplied assessment API, not a durable production accounting database.
+The API stores invoice records in memory. All registered records are cleared when the API process stops or restarts. This is a limitation of the supplied assessment API, not a durable production accounting database.
 
 The supplied API's duplicate check is sequential and is not atomic under concurrent requests. A production system should enforce uniqueness at the database level and support idempotent registration.
 
+### Running the API separately
+
+For manual testing, the API can also be started in a separate terminal:
+
+```powershell
+uv run python accounting_api.py
+```
+
+When using this approach, the CLI can be run directly:
+
+```powershell
+uv run python -m invoice_intake.cli invoices/invoice_01.pdf --validate
+```
+
 ## Inspect or extract an invoice
 
-Run the CLI without additional flags to inspect the document and its ingestion information:
+Run the CLI without additional operation flags to inspect the document and its ingestion information:
 
 ```powershell
 uv run python -m invoice_intake.cli invoices/invoice_02.pdf
@@ -118,7 +165,7 @@ For invoices with multiple pages or many line items, extraction is performed in 
 Validate an invoice against the accounting partner master and existing invoice records:
 
 ```powershell
-uv run python -m invoice_intake.cli invoices/invoice_04.jpg --validate
+uv run python run.py invoices/invoice_04.jpg --validate
 ```
 
 The validation pipeline checks:
@@ -138,7 +185,7 @@ The validation pipeline checks:
 | `needs_review` | Non-blocking warnings require human inspection and explicit approval. |
 | `blocked` | A hard validation failure, duplicate, or unavailable accounting API prevents registration. |
 
-A successful extraction does not automatically mean that an invoice is safe to register.
+A successful extraction does not automatically mean that an invoice is safe to register. Extracted values must be checked against the source document and validation results.
 
 ## Register an invoice
 
@@ -147,10 +194,10 @@ First validate the invoice and inspect the extracted fields, financial calculati
 For an invoice with no validation issues:
 
 ```powershell
-uv run python -m invoice_intake.cli invoices/invoice_02.pdf --register
+uv run python run.py invoices/invoice_02.pdf --register
 ```
 
-The CLI performs extraction and validation again, displays the results, and requests explicit confirmation.
+The CLI performs extraction and validation, displays the results, and requests explicit confirmation.
 
 To authorize registration, type:
 
@@ -167,14 +214,14 @@ For an invoice with non-blocking warnings, inspect the original document and det
 Use:
 
 ```powershell
-uv run python -m invoice_intake.cli invoices/invoice_04.jpg --register --approve-review
+uv run python run.py invoices/invoice_04.jpg --register --approve-review
 ```
 
 The `--approve-review` flag acknowledges the non-blocking warnings as a group. It does not individually resolve warnings or bypass hard validation failures.
 
 The CLI still requires the operator to type `REGISTER`.
 
-Invoices with `blocked` status cannot be registered. Missing tax codes and required accounting fields also prevent payload creation.
+Invoices with `blocked` status cannot be registered. Missing tax codes and required accounting fields also prevent payload creation. In particular, the original accounting API requires a non-empty unit for every line item; the application does not invent missing units.
 
 ### Registration behavior
 
@@ -206,7 +253,9 @@ The following invoice was successfully extracted, validated, approved, and regis
 | Accounting ID | `ACC-0001` |
 | Registration status | `registered` |
 
-The registration was independently verified by retrieving the record through `GET /invoices`. The API health endpoint also reported one registered invoice.
+The registration was independently verified by retrieving the record through `GET /invoices`. The API health endpoint also reported one registered invoice at the time of verification.
+
+The supplied API stores records in memory, so this record is not expected to survive an API restart.
 
 ## Tests
 
@@ -216,19 +265,17 @@ Run the complete automated test suite:
 uv run pytest -q
 ```
 
-The current verified test result is:
+The latest verified test result is:
 
 ```text
-49 passed
+56 passed in 1.86s
 ```
 
-The tests cover supplier matching, registration-number verification, financial validation, date checks, duplicate detection, extraction normalization, ingestion, and accounting registration behavior.
+The tests cover supplier matching, registration-number verification, financial validation, date checks, duplicate detection, extraction normalization, ingestion, accounting registration behavior, and launcher behavior.
 
 ## Configuration
 
 The application reads configuration from `.env` and/or environment variables.
-
-The documented configuration keys include:
 
 | Variable | Purpose |
 |---|---|
@@ -254,7 +301,7 @@ This is an assessment prototype, not a production accounting deployment.
 - Tax-inclusive invoice interpretation is not inferred automatically. Ambiguous cases require human review.
 - AI confidence scores are estimates, not calibrated probabilities.
 - Poor image quality, handwriting, and unusual invoice layouts may affect extraction accuracy.
-- Groq Free-tier limits can restrict processing throughput.
+- Groq Free-tier limits can restrict processing throughput and may cause long retry delays.
 - Production use requires appropriate data protection, monitoring, persistent storage, and operational controls.
 
 ## Future improvements

@@ -2,7 +2,7 @@
 
 The goal is to automate invoice intake for Sample Trading Co., Ltd. The system should read invoices in different formats, extract structured invoice data, verify the extracted information, and register valid invoices in the existing accounting API.
 
-The supplied dataset contains 12 invoices in PDF and image formats, including digital PDFs and scanned documents. The layouts vary between suppliers, and some documents may contain handwritten marks or imperfect image quality.
+The supplied dataset contains 12 invoices in PDF and image formats, including digital PDFs and scanned documents. The layouts vary between suppliers, and some documents contain handwritten marks or imperfect image quality.
 
 The most important business risks are:
 
@@ -50,7 +50,7 @@ The implementation focuses on a working end-to-end invoice intake pipeline withi
 - Duplicate checking against the accounting API and a local SQLite ledger.
 - Human confirmation before accounting registration.
 - Integration with the supplied accounting API.
-- Automated tests for core extraction normalization, validation, and registration behavior.
+- Automated tests for extraction normalization, validation, and registration behavior.
 
 **Scope intentionally limited:**
 
@@ -68,11 +68,13 @@ The implementation uses Python and a modular architecture.
 
 **Document ingestion**
 
-PyMuPDF is used to inspect PDFs, extract their text layer, and render pages when image-based processing is required. Image documents are passed through the image extraction path.
+PyMuPDF is used to inspect PDFs, extract their text layer, and render pages when image-based processing is required. Image documents are processed through the image extraction path.
 
 **AI extraction**
 
-Groq is used for invoice information extraction. A vision-capable model can process invoice images, while digital PDF text is supplied as text to avoid unnecessary image processing.
+Groq is used for invoice information extraction, with the configurable vision-capable model `qwen/qwen3.8-27b`.
+
+Digital PDF text is supplied directly to the model to avoid unnecessary image processing. Scanned images and rendered scanned PDF pages use image-based extraction.
 
 Extraction is separated into header extraction and line-item extraction. Larger line-item collections are split into smaller batches to control request size and reduce truncation.
 
@@ -95,13 +97,13 @@ Business rules are implemented in ordinary Python rather than delegated to the l
 
 **Persistence**
 
-SQLite is used for a local duplicate-registration ledger. The supplied accounting API remains the authoritative integration target for registration in this assessment.
+SQLite is used for a local duplicate-registration ledger. The supplied accounting API remains the integration target for accounting registration.
 
 **Accounting integration**
 
 A dedicated accounting client communicates with the original `accounting_api.py` implementation over HTTP. It handles the API response envelope, authentication header, and error responses.
 
-The supplied accounting API was preserved without changing its behavior.
+The assessment-provided accounting API was preserved without changing its behavior.
 
 # 5. How you used AI, and how you checked it
 
@@ -146,11 +148,27 @@ The tax amount was independently recalculated:
 
 The line-item sum, subtotal, tax, and total reconciled successfully. The tax assignment was supported by the tax summary in the source document.
 
-The invoice passed the validation pipeline with status `ready_for_review`.
+The invoice passed the validation pipeline with status `ready_for_review`. Registration then required explicit human confirmation.
 
-The registration process then required explicit human confirmation before submission.
+**Evaluation across the supplied invoices**
 
-The project includes automated tests for validation and registration behavior. The complete test suite passed with 49 tests.
+All 12 sample invoices produced structured extraction results that passed Pydantic validation. Financial validation passed for 11 of the 12 invoices.
+
+Important findings included:
+
+- **Invoice 04:** The extracted supplier registration number did not match the accounting partner master. It requires human verification.
+- **Invoice 06:** Currency was inferred as JPY from the Japanese invoice context rather than an explicit currency symbol. This should be reviewed.
+- **Invoice 07:** It is a duplicate candidate of Invoice 01, with matching supplier, invoice number, dates, and amounts. It should not be registered again.
+- **Invoice 08:** The extracted tax amount was reconciled against the source tax summaries and invoice total. The corrected value passed financial validation.
+- **Invoice 09:** The extracted total differs from the calculated total by ¥1. It failed financial validation and must be reviewed.
+- **Invoice 10:** The supplier is not present in the supplied accounting partner master, so registration is blocked pending an approved partner record.
+- **Invoice 12:** The extracted supplier name varies slightly from the partner master name, although the registration number matches. The supplier match should be reviewed.
+
+These results demonstrate why structured extraction alone is insufficient for safe accounting registration.
+
+**Testing**
+
+The automated test suite passed with **56 tests**. Tests cover document ingestion, extraction normalization, supplier matching, date validation, financial checks, duplicate detection, registration, and the command-line launcher.
 
 AI extraction is still probabilistic. Confidence values and valid JSON alone are not considered proof of correctness. Human review remains necessary for uncertain or high-risk cases.
 
@@ -172,7 +190,7 @@ The API requires:
 - Valid tax codes.
 - Consistent subtotal, tax, and total amounts.
 
-The application maps its validated invoice model into the API's expected request structure.
+The application maps its validated invoice model into the API's expected request structure. If a required line-item unit is missing, the application blocks registration rather than inventing a value.
 
 Registration requires explicit human approval. Invoices that fail hard validation checks are blocked. Invoices requiring review cannot be submitted without an explicit approval step.
 
@@ -196,24 +214,75 @@ Its duplicate check is not atomic under concurrent requests. Therefore, this imp
 
 The prototype uses Groq for AI extraction and local processing for document ingestion and deterministic validation.
 
-The actual AI cost depends on the selected model, token consumption, image processing, invoice complexity, and provider pricing. A reliable production estimate requires representative invoice volumes and measured usage. Free-tier rate limits are not a production capacity guarantee.
+## AI API cost estimate
 
-**Main limitations and risks**
+The selected model is `qwen/qwen3.8-27b`. The Groq pricing used for this estimate is:
+
+| Usage | Price |
+|---|---:|
+| Input tokens | $0.80 per 1 million tokens |
+| Output tokens | $4.00 per 1 million tokens |
+
+For initial budgeting, I assume an average of **20,000 input tokens and 3,000 output tokens per invoice**. This is a planning assumption that includes extraction prompts, invoice content, line-item batches, and structured responses. Actual usage must be measured from API responses.
+
+Estimated AI cost per invoice:
+
+- Input: 20,000 × $0.80 / 1,000,000 = $0.016
+- Output: 3,000 × $4.00 / 1,000,000 = $0.012
+- **Estimated total: $0.028 per invoice**
+
+| Monthly invoice volume | Estimated AI cost |
+|---:|---:|
+| 12 invoices | $0.34 |
+| 1,000 invoices | $28 |
+| 5,000 invoices | $140 |
+| 10,000 invoices | $280 |
+
+I would reserve an additional 25% for retries, unusually complex invoices, and variation in document length.
+
+| Monthly invoice volume | AI budget including 25% allowance |
+|---:|---:|
+| 1,000 invoices | $35 |
+| 5,000 invoices | $175 |
+| 10,000 invoices | $350 |
+
+These figures are estimates, not actual measured bills. Scanned documents, large line-item collections, repeated extraction attempts, and poor-quality images can increase token consumption. The final cost should be recalculated using actual input and output token usage recorded for representative invoices.
+
+## Infrastructure and operating cost
+
+For a small initial deployment, I would use the following indicative monthly planning budget:
+
+| Component | Estimated monthly cost |
+|---|---:|
+| Small application server / VPS | $10–30 |
+| Basic document storage and backups | $5–20 |
+| SQLite and local processing | Included in application hosting |
+| AI API at 1,000 invoices | Approximately $35 |
+| **Estimated total at 1,000 invoices/month** | **$50–85** |
+
+At 5,000 invoices per month, the estimated combined budget would be approximately **$190–225**, using the same infrastructure allowance and the AI budget above.
+
+These infrastructure figures are preliminary budgeting allowances, not supplier quotations. Actual hosting, storage, backup, monitoring, network, and security costs depend on the selected deployment provider and retention requirements.
+
+Development labor, taxes, enterprise support, and the cost of a human review team are excluded.
+
+## Main limitations and risks
 
 - **Model errors:** AI may misread supplier details, dates, amounts, or line items. Evidence-based validation and human review reduce this risk.
+- **Model availability:** The selected Qwen model is listed by Groq as a Preview model. A production deployment should evaluate a stable supported alternative before depending on it.
 - **Image quality:** Low-resolution scans, handwriting, skewed pages, and unusual layouts can reduce extraction accuracy.
 - **Large documents:** Large invoices require batching, which increases processing time and API requests.
-- **Rate limits:** Free-tier API limits can interrupt processing. Production deployment needs an appropriate service plan, retry policies, and request monitoring.
+- **Rate limits:** Free-tier API limits can interrupt processing. During testing, some invoices experienced significant delays due to rate limits and retries. Production deployment needs an appropriate service plan, retry policies, and request monitoring.
 - **Duplicate registration:** The supplied API's in-memory storage and non-atomic duplicate checks are not sufficient for concurrent production workloads.
 - **Data protection:** Sending invoice content to an external AI provider requires an appropriate data-processing and privacy review.
 - **Operational resilience:** Production deployment needs persistent job tracking, structured logs, monitoring, backups, and recovery procedures.
 - **Human review:** Low-confidence or conflicting information should be reviewed rather than automatically registered.
 
-**Production improvements**
+## Production improvements
 
 For a production system, I would introduce persistent accounting integration, idempotency protection, a review dashboard, user authentication, audit logs, secure document storage, monitoring, and a controlled retry mechanism.
 
-I would also benchmark extraction accuracy and processing cost across representative invoices before selecting a production model and capacity plan.
+I would also benchmark extraction accuracy, actual token consumption, processing time, and cost across representative invoices before selecting a production model and capacity plan.
 
 # 8. What you would do with another 8 hours
 
@@ -222,7 +291,7 @@ With another eight hours, I would prioritize the following:
 1. Build a simple human-review interface showing the source document alongside extracted invoice fields and line items.
 2. Add field-level correction and revalidation before registration.
 3. Add confidence-based review rules and clearer handling of missing or uncertain fields.
-4. Run and document a systematic evaluation across all 12 supplied invoices, recording extraction accuracy, financial validation results, and failure cases.
+4. Improve the evaluation report with field-level extraction accuracy, financial validation results, supplier matching outcomes, and documented failure cases across all 12 invoices.
 5. Improve handling of unusual invoice layouts, handwritten marks, and low-quality scans.
 6. Add more integration tests for API errors, duplicate registration, and recovery scenarios.
 7. Improve operational logging and document processing reports.
